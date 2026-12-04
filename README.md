@@ -1,11 +1,13 @@
 # Equinox: Homecoming First Person
 
-This client-side mod introduces a first-person view for [Equinox: Homecoming](https://store.steampowered.com/app/3258290/Equinox_Homecoming/). See the world through the eyes of your character, on the horse and on foot, and look around as far as a rider can turn head and eyes.
+This client-side mod introduces a first-person view for [Equinox: Homecoming](https://store.steampowered.com/app/3258290/Equinox_Homecoming/).
 
-> [!CAUTION]
-> This mod runs code in an online game. Use it at your own risk. It doesn't read, change, or send any account or player data. Other players see you as before.
+https://github.com/user-attachments/assets/1fc85426-ec41-4a1b-8ee3-502f407b487c
 
 ## Getting Started
+
+> [!CAUTION]
+> This mod runs code in an online game. Use it at your own risk. It doesn't read, change, or send any account or player data.
 
 You need to own the game on [Steam](https://store.steampowered.com/app/3258290/Equinox_Homecoming/).
 
@@ -25,3 +27,7 @@ Have feedback, found a bug, have a feature request, or need help? Open an [issue
 ## Acknowledgements
 
 This project wouldn't be possible without [Blue Scarab Entertainment](https://www.bluescarab.se/), the studio behind _Equinox: Homecoming_, and the people behind [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) modding API.
+
+## Disclaimer
+
+This is an unofficial fan project. It is not affiliated with, endorsed by, or made with the permission of [Blue Scarab Entertainment](https://www.bluescarab.se/). _Equinox: Homecoming_ and everything in it belong to the studio. If you represent the studio and want this project taken down, open an [issue](https://github.com/dreamfarer/equinox-first-person/issues/new/choose) or contact me, and I will take it down.
