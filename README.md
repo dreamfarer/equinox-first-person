@@ -1,0 +1,27 @@
+# Equinox: Homecoming First Person
+
+This client-side mod introduces a first-person view for [Equinox: Homecoming](https://store.steampowered.com/app/3258290/Equinox_Homecoming/). See the world through the eyes of your character, on the horse and on foot, and look around as far as a rider can turn head and eyes.
+
+> [!CAUTION]
+> This mod runs code in an online game. Use it at your own risk. It doesn't read, change, or send any account or player data. Other players see you as before.
+
+## Getting Started
+
+You need to own the game on [Steam](https://store.steampowered.com/app/3258290/Equinox_Homecoming/).
+
+1. Download `equinox-first-person-v….zip` from the latest [release](https://github.com/dreamfarer/equinox-first-person/releases/latest) and unzip it anywhere, for example, in `Downloads`.
+2. Open the folder of the game: in Steam, right-click the game and choose **Manage**, then **Browse local files**.
+3. Close the game and copy the `ThunderHorse` folder of the release into the folder of the game, so that it merges with the `ThunderHorse` folder that is there. If UE4SS is there already, its settings and its list of mods are replaced.
+4. Start the game and press **F5** to ride in first person, and again for the camera of the game.
+
+The mod works together with [Equinox: Homecoming Show Jumping](https://github.com/dreamfarer/equinox-show-jumping). Both come with the same UE4SS, so install them in any order.
+
+To remove the mod, delete `EquinoxFirstPerson` from `ThunderHorse/Binaries/Win64/ue4ss/Mods`. To remove UE4SS as well, delete `dwmapi.dll` and `ue4ss` from `ThunderHorse/Binaries/Win64`. This removes every other mod in there too.
+
+## Help, Feedback, Issues, Suggestions
+
+Have feedback, found a bug, have a feature request, or need help? Open an [issue](https://github.com/dreamfarer/equinox-first-person/issues/new/choose) on GitHub.
+
+## Acknowledgements
+
+This project wouldn't be possible without [Blue Scarab Entertainment](https://www.bluescarab.se/), the studio behind _Equinox: Homecoming_, and the people behind [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) modding API.

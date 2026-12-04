@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+env:
+  UE4SS_VERSION: v4.0.0
+  UE4SS_SHA256: 251ad0d1381a241750e036f5918cbf2b5d7ec58ebc608cb2dd09d459d0c81e45
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Fetch UE4SS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$UE4SS_VERSION" --repo UE4SS-RE/RE-UE4SS --pattern "UE4SS_${UE4SS_VERSION}.zip"
+          echo "$UE4SS_SHA256  UE4SS_${UE4SS_VERSION}.zip" | sha256sum --check
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          folder="equinox-first-person-${GITHUB_REF_NAME}"
+          win64="$folder/ThunderHorse/Binaries/Win64"
+          mod="$win64/ue4ss/Mods/EquinoxFirstPerson"
+          mkdir -p "$win64"
+          unzip -q "UE4SS_${UE4SS_VERSION}.zip" -d "$win64"
+
+          # UE4SS is packed exactly as equinox-show-jumping packs it, so that
+          # either mod can be copied over the other: keep both in step.
+
+          # The hooks of UE4SS that the mod doesn't use are switched off: with
+          # all of them on, the game crashes in UE4SS while it loads its first map.
+          settings="$win64/ue4ss/UE4SS-settings.ini"
+          unused="InitGameState|LoadMap|CallFunctionByNameWithArguments|BeginPlay|EndPlay|LocalPlayerExec|AActorTick|GameViewportClientTick"
+          sed -i -E "s/^(Hook($unused)[[:space:]]*=[[:space:]]*)1/\10/" "$settings"
+          test "$(grep -cE "^Hook($unused)[[:space:]]*=[[:space:]]*0" "$settings")" -eq 8
+
+          # Of the mods UE4SS comes with, only the one that gives the game its
+          # console is kept, with the library the mods share. The others
+          # aren't used and are taken out.
+          mods="$win64/ue4ss/Mods"
+          test -d "$mods/ConsoleEnablerMod"
+          test -f "$mods/shared/UEHelpers/UEHelpers.lua"
+          test -f "$mods/mods.txt"
+          find "$mods" -mindepth 1 -maxdepth 1 ! -name ConsoleEnablerMod ! -name shared -exec rm -r {} +
+          printf 'ConsoleEnablerMod : 1\n' > "$mods/mods.txt"
+
+          # The mod itself. enabled.txt is what makes UE4SS start it.
+          mkdir -p "$mod"
+          cp -r runtime/scripts "$mod"
+          touch "$mod/enabled.txt"
+
+          cp README.md LICENSE "$folder"
+          zip -r "$folder.zip" "$folder"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "equinox-first-person-${GITHUB_REF_NAME}.zip" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
