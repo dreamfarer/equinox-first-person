@@ -7,7 +7,7 @@ https://github.com/user-attachments/assets/1fc85426-ec41-4a1b-8ee3-502f407b487c
 ## Getting Started
 
 > [!CAUTION]
-> This mod runs code in an online game. Use it at your own risk. It doesn't read, change, or send any account or player data.
+> This mod runs code in an online game. Use it at your own risk. It doesn't read, change, or send account or player data, and it doesn't affect other players.
 
 You need to own the game on [Steam](https://store.steampowered.com/app/3258290/Equinox_Homecoming/).
 
