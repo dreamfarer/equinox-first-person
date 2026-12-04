@@ -11,10 +11,10 @@ https://github.com/user-attachments/assets/1fc85426-ec41-4a1b-8ee3-502f407b487c
 
 You need to own the game on [Steam](https://store.steampowered.com/app/3258290/Equinox_Homecoming/).
 
-1. Download `equinox-first-person-v….zip` from the latest [release](https://github.com/dreamfarer/equinox-first-person/releases/latest) and unzip it anywhere, for example, in `Downloads`.
+1. Download `equinox-first-person-v….zip` from the latest release ([here](https://github.com/dreamfarer/equinox-first-person/releases/latest)) and unzip it anywhere, for example, in `Downloads`.
 2. Open the folder of the game: in Steam, right-click the game and choose **Manage**, then **Browse local files**.
-3. Close the game and copy the `ThunderHorse` folder of the release into the folder of the game, so that it merges with the `ThunderHorse` folder that is there. If UE4SS is there already, its settings and its list of mods are replaced.
-4. Start the game and press **F5** to ride in first person, and again for the camera of the game.
+3. Close the game and copy the `ThunderHorse` folder of the release into the folder of the game, so that it merges with the `ThunderHorse` folder that is there. If Windows shows the **Replace or Skip Files** dialog, choose **Replace the files in the destination**. This happens if you already have another mod that uses UE4SS installed.
+5. Start the game and press **F5** to ride in first person, and again for the camera of the game.
 
 The mod works together with [Equinox: Homecoming Show Jumping](https://github.com/dreamfarer/equinox-show-jumping). Both come with the same UE4SS, so install them in any order.
 
