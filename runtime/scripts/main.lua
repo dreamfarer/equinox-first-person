@@ -232,6 +232,43 @@ end
 --
 -- When the game shows something else, as a cutscene or its photo mode, the
 -- mod lets it, and takes the view back when the game is back at the character.
+--
+-- The game also turns its view to the player again while the eyes are the
+-- view, and then they stay the view: nothing else is shown by that. It does
+-- so when the character gets on the horse and at the end of getting off,
+-- more than once each time: its controller begins a slow turn of the view to
+-- the body the player moves from then on, the server tells the game of the
+-- player the same, and the engine looks at a body that the player gets to
+-- move (in the game's files: `BeginMountingActor` and `PNMS_PossessPawn` of
+-- ThunderPlayerController call `SetViewTargetWithBlend`, over 1 and 0.75
+-- seconds, which the server passes on with `ClientSetViewTarget`; the body
+-- comes with `ClientRestart`). And it does so for the care of the horse that
+-- has a camera of its own, as picking the hooves and brushing: the game looks
+-- through that camera meanwhile, and at the character after it
+-- (`TeleportPawn` and `EndActivity` of PlayerActivityComponent). Petting has
+-- no such camera.
+--
+-- The view is taken back with the cameras that are there: in the game's own
+-- call where the mod can be in that call (TURNS below), so that no frame is
+-- drawn in between, and before the next frame otherwise. A turn that the game
+-- begins slowly has hardly moved the view in that one frame. Taken back up to
+-- a tick later, and with new cameras each time, the view flickered.
+--
+-- Getting off the horse ends with one frame in which the body isn't drawn
+-- where it stands. Until then the character hangs on the saddle, and its body
+-- is in a pose that is made for that: one that reaches down to the ground
+-- beside the horse. Then the game puts the character on its feet, some way
+-- off, a frame before the body gets the pose of one that stands. In that one
+-- frame the pose reaches down from there, and the neck is in the ground, as
+-- far below where it was as a person is tall. From behind the character it is
+-- hardly seen; through its eyes it is a frame from inside the ground. It
+-- comes between one and a few frames after the player has the body of the
+-- character again.
+--
+-- So the camera lets go of the neck then, and stays where it is until the
+-- body stands as it is drawn. From there it goes to the neck again over a
+-- quarter of a second, hanging on it already: the character stands half a
+-- metre from where getting off has shown it.
 ---------------------------------------------------------------------------
 
 local VIEW_KEY = "F5"
@@ -250,12 +287,42 @@ local EYES_AHEAD, EYES_ABOVE = 6.8, 6.3
 -- What is on the head of a character. These parts aren't drawn as a whole:
 -- hair has bones of its own, which don't go with the head of the body.
 local HEAD_PARTS = { "HairSlot", "HatSlot" }
-local KEEP_WORLD, SNAP = 1, 2 -- EAttachmentRule
+local KEEP_WORLD, SNAP = 1, 2 -- EAttachmentRule; to keep the place is 1 in EDetachmentRule too
+-- The end of getting off, in cm. In the saddle the body of the character is
+-- at the place of the character itself, on its feet it is half its height
+-- below it: nearer than SEATED it is still placed as in the saddle. And the
+-- body stands as it is drawn once the neck has moved less than STEADY against
+-- the character from one frame to the next.
+local SEATED, STEADY = 5, 10
+-- In seconds: how long the camera waits at most for the body to stand, and
+-- how long it takes to the neck again.
+local HOLD_MOST, GLIDE = 2, 0.25
+-- EAutoReceiveInput: the first player. A camera that is for a player keeps
+-- the view when that player gets another body to move: the engine doesn't
+-- look at the body then (APlayerController::AutoManageActiveCameraTarget, in
+-- a game that is the client of a server, as this one always is).
+local FOR_PLAYER = 1
+-- What a character does, as the game has it: the care of the horse is of
+-- this kind, and some of it has a camera of its own.
+local ACTIVITY = "/Script/ThunderHorse.Activity"
+-- The calls of the game in which it may turn its view to the player: the
+-- server turns it, the player gets a body to move, the controller begins to
+-- get the character on the horse or takes a body, and what a character does
+-- has changed. The mod is in these calls, and takes the view back in them.
+local TURNS = {
+    "/Script/Engine.PlayerController:ClientSetViewTarget",
+    "/Script/Engine.PlayerController:ClientRestart",
+    "/Script/AdsMountingSystem.RiderControllerInterface:BeginMountingActor",
+    "/Script/AdsMountingSystem.RiderControllerInterface:PNMS_PossessPawn",
+    "/Script/ThunderHorse.ActivityComponent:OnRep_CurrentActivity",
+}
 
 local key_pressed = false -- the key was pressed since the last tick
 local wanted = false      -- first person is switched on
-local view = nil          -- while the eyes are the view: { camera, lens, through, rides, controller, character, mesh, body, parts, hidden, headless }
-local every_frame = false -- the view is turned on every frame, not only on every tick
+local view = nil          -- while the eyes are the view: { camera, lens, through, rides, controller, character, actor, mesh, body, landing, parts, hidden, headless }
+local every_frame = false -- the view is turned and kept on every frame, not only on every tick
+local kept, kept_from = 0, nil -- how often the view was taken back from the game and from what the last time, for `efp debug`
+local in_call = {}        -- the calls of TURNS that the mod is in
 
 -- An angle as one between -180 and 180.
 local function turn_of(angle)
@@ -357,8 +424,18 @@ local function body_of(controller, character)
     return ok and valid(pawn) and pawn or character
 end
 
--- Whether the game looks at the character or the horse of the player, with
--- its own camera.
+-- Whether an actor is something a character does. The game only looks at
+-- that for the character of the player.
+local activity_class
+local function is_activity(actor)
+    if not valid(activity_class) then activity_class = StaticFindObject(ACTIVITY) end
+    if not valid(activity_class) then return false end
+    local ok, result = pcall(function() return actor:IsA(activity_class) end)
+    return ok and result == true
+end
+
+-- Whether the game looks at the player, with a camera of its own: at the
+-- character or the horse, or at what the character does.
 local function looks_at_player(controller, target)
     if not valid(target) then return false end
     local address = target:GetAddress()
@@ -366,7 +443,115 @@ local function looks_at_player(controller, target)
         local ok, actor = pcall(function() return controller[name] end)
         if ok and valid(actor) and actor:GetAddress() == address then return true end
     end
-    return false
+    return is_activity(target)
+end
+
+-- Takes the view back when the game has turned it to the player, with the
+-- cameras that are there. That also ends a slow turn that the game has begun:
+-- while it turns, what it turns to is what it says it looks at. Called on
+-- every frame, and in the calls of the game that turn its view.
+local function keep_view()
+    if not view then return end
+    local ok, problem = pcall(function()
+        local controller, through = view.controller, view.through
+        if not valid(controller) or not valid(through) then return end
+        local target = controller:GetViewTarget()
+        if not valid(target) or target:GetAddress() == through:GetAddress() then return end
+        if not looks_at_player(controller, target) then return end -- something else is shown: the tick lets it
+        controller:SetViewTargetWithBlend(through, 0.0, 0, 0.0, false)
+        kept = kept + 1
+        local named, name = pcall(function() return target:GetFullName() end)
+        kept_from = named and type(name) == "string" and name or nil
+    end)
+    if not ok then log_once("The view can't be kept: " .. tostring(problem)) end
+end
+
+local function apart(a, b)
+    return math.sqrt((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (a.Z - b.Z) ^ 2)
+end
+
+-- Hangs the camera on the neck, at the joint itself.
+local function to_neck(camera, mesh)
+    camera:K2_AttachToComponent(mesh, FName(NECK_BONE), SNAP, KEEP_WORLD, KEEP_WORLD, false)
+end
+
+-- The end of getting off, while `view.landing` is there: { held, pose, from,
+-- off, over }. The camera lets go of the neck before the game puts the
+-- character on its feet, stays where it is until the body stands as it is
+-- drawn, and goes to the neck again from there. Called on every frame. The
+-- calls of the game that the mod is in only make it let go, `only_let_go`:
+-- the player gets the body of the character back in one of them, and that is
+-- before the frame in which nothing may be drawn from the neck.
+local function land(only_let_go)
+    local landing = view and view.landing
+    if not landing or landing.over then return end
+    local ok, problem = pcall(function()
+        local actor, mesh, camera = view.actor, view.mesh, view.camera
+        if not valid(actor) or not valid(mesh) or not valid(camera) then return end
+        local now = os.clock()
+        if landing.from then
+            if only_let_go then return end
+            -- To the neck again: what the camera is off it gets less, slowly
+            -- at both ends.
+            local left = 1 - math.min(1, (now - landing.from) / GLIDE)
+            left = left * left * (3 - 2 * left)
+            camera:K2_GetRootComponent():K2_SetRelativeLocation({ X = landing.off.X * left, Y = landing.off.Y * left, Z = landing.off.Z * left }, false, {}, true)
+            landing.over = left == 0
+            return
+        end
+        local at = actor:K2_GetActorLocation()
+        local seated = apart(at, mesh:K2_GetComponentLocation()) < SEATED
+        if not landing.held then
+            if not seated then
+                landing.over = true -- on its feet already
+                return
+            end
+            local pawn = view.controller.Pawn
+            if (valid(pawn) and pawn:GetAddress() == view.character) or not valid(actor:GetAttachParentActor()) then
+                camera:K2_DetachFromActor(KEEP_WORLD, KEEP_WORLD, KEEP_WORLD)
+                landing.held = now
+            end
+            return
+        end
+        if only_let_go then return end
+        -- Where the neck is from the character says which pose the body is in.
+        local neck = mesh:GetSocketLocation(FName(NECK_BONE))
+        local pose = { X = neck.X - at.X, Y = neck.Y - at.Y, Z = neck.Z - at.Z }
+        local stands = not seated and landing.pose ~= nil and apart(pose, landing.pose) < STEADY
+        landing.pose = pose
+        if stands or now - landing.held > HOLD_MOST then
+            -- On the neck again, but not at it yet: the game says how far off
+            -- it the camera is, as the joint has it.
+            camera:K2_AttachToComponent(mesh, FName(NECK_BONE), KEEP_WORLD, KEEP_WORLD, KEEP_WORLD, false)
+            local off = camera:K2_GetRootComponent().RelativeLocation
+            landing.from, landing.off = now, { X = off.X, Y = off.Y, Z = off.Z }
+        end
+    end)
+    if not ok then
+        log_once("The camera can't wait for the body at the end of getting off: " .. tostring(problem))
+        landing.over = true
+        pcall(function() to_neck(view.camera, view.mesh) end)
+    end
+end
+
+-- Goes into the calls of the game that may turn its view to the player, to
+-- take the view back right after them: no frame is drawn in between. A call
+-- that the mod can't be in only means that the view is taken back before the
+-- next frame instead.
+local function watch_turns()
+    if type(RegisterHook) ~= "function" then return end
+    for _, name in ipairs(TURNS) do
+        if not in_call[name] then
+            -- Of the two functions, UE4SS calls the first one before the
+            -- game's own and the second one after it.
+            local ok, problem = pcall(RegisterHook, name, function() end, function()
+                keep_view()
+                land(true)
+            end)
+            in_call[name] = ok
+            if not ok then log_once("The mod can't be in the game's call " .. name .. ": " .. tostring(problem)) end
+        end
+    end
 end
 
 -- Ends the view through the eyes. The game gets its camera back if it is
@@ -408,13 +593,13 @@ local function enter_eyes(controller, character)
         local camera = world:SpawnActor(class, mesh:GetSocketLocation(FName(NECK_BONE)), { Pitch = 0, Yaw = 0, Roll = 0 })
         if not valid(camera) then error("the game didn't put a camera into the world", 0) end
         -- From here on `leave_eyes` takes out of the world what was put into it.
-        view = { camera = camera, controller = controller, character = character:GetAddress(), mesh = mesh, parts = {}, hidden = {} }
+        view = { camera = camera, controller = controller, character = character:GetAddress(), actor = character, mesh = mesh, parts = {}, hidden = {} }
         local lens = camera.CameraComponent
         view.lens = lens
         -- The camera goes with the joint but doesn't turn with it: `turn_view`
         -- turns it as the head, and the lens to where the view looks.
         camera:K2_GetRootComponent():SetAbsolute(false, true, true)
-        camera:K2_AttachToComponent(mesh, FName(NECK_BONE), SNAP, KEEP_WORLD, KEEP_WORLD, false)
+        to_neck(camera, mesh)
         lens:SetAbsolute(false, true, false)
         lens:K2_SetRelativeLocation({ X = EYES_AHEAD, Y = 0, Z = EYES_ABOVE }, false, {}, true)
 
@@ -423,6 +608,9 @@ local function enter_eyes(controller, character)
         local through = world:SpawnActor(class, mesh:GetSocketLocation(FName(NECK_BONE)), { Pitch = 0, Yaw = 0, Roll = 0 })
         if not valid(through) then error("the game didn't put a second camera into the world", 0) end
         view.through = through
+        -- A game that doesn't take this still has the view taken back from
+        -- it, in the call in which the player gets a body.
+        try("a camera for the player", function() through.AutoActivateForPlayer = FOR_PLAYER end)
         local sight = through.CameraComponent
         sight:SetConstraintAspectRatio(false) -- a camera of this kind has black bars otherwise
         sight:SetFieldOfView(FIELD_OF_VIEW)
@@ -439,6 +627,7 @@ local function enter_eyes(controller, character)
         turn_view()
         controller:SetViewTargetWithBlend(through, 0.0, 0, 0.0, false)
         show_head(false)
+        watch_turns() -- from the first time on that the eyes are the view
         return true
     end)
 end
@@ -456,9 +645,13 @@ local function tick()
     local controller = get_controller()
     local character = controller and controller.PlayerCharacter
     if not valid(character) then return leave_eyes() end -- between two maps
+    -- The eyes of this character are there to look through.
+    local intact = view ~= nil and valid(view.camera) and valid(view.through) and valid(view.mesh)
+        and view.character == character:GetAddress() and valid(view.controller) and view.controller:GetAddress() == controller:GetAddress()
+    -- Also here, for a UE4SS that doesn't call the mod on every frame.
+    if intact then keep_view() end
     local target = try("what the game looks at", function() return controller:GetViewTarget() end)
-    local through_eyes = view ~= nil and valid(view.camera) and valid(view.through) and valid(view.mesh) and valid(target)
-        and target:GetAddress() == view.through:GetAddress() and view.character == character:GetAddress()
+    local through_eyes = intact and valid(target) and target:GetAddress() == view.through:GetAddress()
 
     if not through_eyes then
         -- Another view than the player's is the game's choice, as a cutscene.
@@ -474,8 +667,20 @@ local function tick()
     local mount = controller.OwnedMountCharacter
     local riding = valid(mount) and valid(try("GetRider", function() return mount:GetRider() end))
     view.body = riding and mount or nil
+    if riding then
+        if view.landing then
+            -- In the saddle again, wherever the camera was on its way.
+            if view.landing.held and not view.landing.over then try("the camera on the neck", function() to_neck(view.camera, view.mesh) end) end
+            view.landing = nil
+        end
+    elseif not view.landing and valid(try("what the character hangs on", function() return character:GetAttachParentActor() end)) then
+        view.landing = {} -- getting off: the horse has no rider any more, and the character still hangs on it
+    end
     ride_on(body_of(controller, character))
-    if not every_frame then turn_view() end
+    if not every_frame then
+        land()
+        turn_view()
+    end
 end
 
 local function safe_tick()
@@ -497,9 +702,6 @@ local function describe(output)
             -- The neck is animated, the hidden head stands still on the body:
             -- how far it is from the neck says how far the body has leaned.
             local neck, head, eyes = view.mesh:GetSocketLocation(FName(NECK_BONE)), view.mesh:GetSocketLocation(FName(HEAD_BONE)), view.lens:K2_GetComponentLocation()
-            local function apart(a, b)
-                return math.sqrt((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (a.Z - b.Z) ^ 2)
-            end
             line(string.format("eyes: %.1f cm from the top of the neck, the hidden head is read %.1f cm from there, head hidden %s, parts on the head hidden %d of %d",
                 apart(eyes, neck), apart(head, neck), tostring(view.mesh:IsBoneHiddenByName(FName(HEAD_BONE))), #view.hidden, #view.parts))
             -- The horse is turned on to here when a key that turns it is let
@@ -512,6 +714,14 @@ local function describe(output)
     line("game: build " .. tostring(game_build))
     line(string.format("view: %s, turned %s", view and (view.body and "the rider's, in the saddle" or "the rider's, on foot")
         or wanted and "the rider's once the game looks at the character" or "the game's", every_frame and "every frame" or "every tick"))
+    -- How often the game has turned its view to the player while the eyes
+    -- were the view, and in how many of its calls that do so the mod is.
+    local calls = 0
+    for _, name in ipairs(TURNS) do
+        if in_call[name] then calls = calls + 1 end
+    end
+    line(string.format("kept: the view was taken back from the game %d times%s, the mod is in %d of the game's %d calls that turn it",
+        kept, kept_from and ", the last time from " .. kept_from or "", calls, #TURNS))
 end
 
 local HELP = {
@@ -538,8 +748,13 @@ if type(RegisterKeyBind) == "function" and type(Key) == "table" and Key[VIEW_KEY
 else
     log("This UE4SS has no keys: the view is changed with `efp view` in the console.")
 end
--- A view that is turned on every tick only would stutter.
+-- A view that is turned on every tick only would stutter, and one that is
+-- taken back from the game on every tick only would flicker.
 if type(LoopInGameThreadAfterFrames) == "function" and EngineTickAvailable ~= false then
-    every_frame = pcall(LoopInGameThreadAfterFrames, 1, turn_view)
+    every_frame = pcall(LoopInGameThreadAfterFrames, 1, function()
+        keep_view()
+        land()
+        turn_view()
+    end)
 end
 log("Started. " .. VIEW_KEY .. " changes the view.")

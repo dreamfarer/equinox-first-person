@@ -29,12 +29,19 @@ local heading = 0 -- where the horse faces
 local horse = body({
     K2_GetActorRotation = function() return { Pitch = 0, Yaw = heading, Roll = 0 } end,
     GetRider = function() return object({}) end,
+    GetFullName = function() return "BP_PlayerMount_C Horse" end,
 })
 -- The character of the player: a body with a neck and a head, and hair.
 local neck_at = { X = 10, Y = 0, Z = 160 } -- the last joint of the neck, in the world
+-- As in the game: in the saddle the character hangs on the horse, and its
+-- body is placed where the character itself is. On its feet it hangs on
+-- nothing, and the body is placed half the height of the character below it.
+local actor_at, hangs_on, body_below = { X = 0, Y = 0, Z = 91.5 }, nil, 0
+local function copy(place) return { X = place.X, Y = place.Y, Z = place.Z } end
 local function head_mesh()
     return object({
         hidden = {},
+        K2_GetComponentLocation = function() return { X = actor_at.X, Y = actor_at.Y, Z = actor_at.Z - body_below } end,
         DoesSocketExist = function(_, name) return name:find("BND_", 1, true) == 1 end,
         -- As in the game, a head that isn't drawn isn't animated: it stays
         -- where it was hidden, and only the neck is where the body is.
@@ -54,7 +61,11 @@ end
 local character = body({
     Mesh = head_mesh(), HairSlot = head_mesh(), HatSlot = head_mesh(),
     K2_GetActorRotation = function() return { Pitch = 0, Yaw = 0, Roll = 0 } end,
+    K2_GetActorLocation = function() return copy(actor_at) end,
+    GetAttachParentActor = function() return hangs_on end,
+    GetFullName = function() return "BP_PlayerCharacter_C Character" end,
 })
+hangs_on = horse -- the test begins in the saddle
 character.HatSlot.visible = false -- no hat is worn
 local looking = { Pitch = 0, Yaw = 0, Roll = 0 } -- where the controller looks
 local controller = object({
@@ -71,13 +82,35 @@ local controller = object({
 -- A camera, as the game puts it into the world. What hangs on something is
 -- where that is if its place was snapped to it, and turns with it if its
 -- turn was.
+local function place(self)
+    if self.parent and self.parent.GetSocketLocation then
+        local joint, off = self.parent:GetSocketLocation(self.socket), self.root.RelativeLocation
+        return { X = joint.X + off.X, Y = joint.Y + off.Y, Z = joint.Z + off.Z }
+    end
+    return self.let_go_at or self.location
+end
 local function attach(self, parent, socket, location, rotation)
+    local was = self.root and place(self)
     self.parent, self.socket, self.snapped, self.turns = parent, socket, location == 2, rotation == 2
+    if self.root then -- an actor: snapped it is at the joint, else it stays where it is and its root says how far off the joint that is
+        local off = { X = 0, Y = 0, Z = 0 }
+        if location == 1 and parent.GetSocketLocation then
+            local joint = parent:GetSocketLocation(socket)
+            off = { X = was.X - joint.X, Y = was.Y - joint.Y, Z = was.Z - joint.Z }
+        end
+        self.root.RelativeLocation = off
+    end
     return true
 end
 local function actor(class, location, rotation)
-    return object({
-        class = class, location = location, rotation = rotation,
+    local made
+    local root = object({
+        RelativeLocation = { X = 0, Y = 0, Z = 0 },
+        SetAbsolute = function(_, location, rotation) made.absolute = { location, rotation } end,
+        K2_SetRelativeLocation = function(self, off) self.RelativeLocation = off end,
+    })
+    made = object({
+        class = class, location = location, rotation = rotation, root = root,
         CameraComponent = object({
             SetConstraintAspectRatio = function(self, constrained) self.constrained = constrained end, SetFieldOfView = function(self, angle) self.angle = angle end,
             SetAbsolute = function(self, location, rotation) self.absolute = { location, rotation } end,
@@ -86,10 +119,12 @@ local function actor(class, location, rotation)
             K2_GetComponentLocation = function(self) return { X = neck_at.X + self.relative.X, Y = neck_at.Y + self.relative.Y, Z = neck_at.Z + self.relative.Z } end,
             K2_AttachToComponent = attach,
         }),
-        K2_GetRootComponent = function(self)
-            return object({ SetAbsolute = function(_, location, rotation) self.absolute = { location, rotation } end })
-        end,
+        K2_GetRootComponent = function() return root end,
         K2_AttachToComponent = attach,
+        K2_DetachFromActor = function(self, location)
+            if location == 1 then self.let_go_at = place(self) end -- it stays where it is
+            self.parent, self.socket, self.snapped = nil, nil, false
+        end,
         K2_SetActorRotation = function(self, new) self.rotation = new end,
         -- As in the game: what turns with a body is turned as the body.
         K2_GetActorRotation = function(self)
@@ -100,6 +135,7 @@ local function actor(class, location, rotation)
         end,
         K2_DestroyActor = function(self) self.IsValid = function() return false end end,
     })
+    return made
 end
 local spawned = {} -- the cameras of the mod, in the order it made them
 local world = object({ SpawnActor = function(_, class, location, rotation)
@@ -138,6 +174,15 @@ end
 function FindFirstOf(name)
     if name == "BP_EntryHUD_C" then return game.menu end
     return controller
+end
+-- The calls of the game that the mod is in: what it wants called before the
+-- game's own function and after it. `game.unknown` is a call that this game
+-- doesn't have.
+local hooks = {}
+function RegisterHook(name, before, after)
+    if name == game.unknown then error("no function with that name was found") end
+    hooks[name] = { before = before, after = after }
+    return 1, 2 -- what UE4SS knows the two by
 end
 package.loaded.UEHelpers = {
     GetWorld = function() return world end,
@@ -247,6 +292,7 @@ expect(near(lens.rotation.Pitch, -80) and near(camera.rotation.Pitch, -50), "and
 local rider = horse.GetRider
 horse.GetRider = function() return nil end
 controller.Pawn = character
+hangs_on, body_below = nil, 91.5
 loop()
 looking = { Pitch = 0, Yaw = 170, Roll = 0 }
 frame()
@@ -254,15 +300,183 @@ expect(eyes() == through and near(lens.rotation.Yaw, 170) and near(camera.rotati
 expect(through.parent == character:K2_GetRootComponent() and through.turns, "on foot, what the game looks through goes with the character")
 horse.GetRider = rider
 controller.Pawn = horse
+hangs_on, body_below = horse, 0
 loop()
 expect(through.parent == horse:K2_GetRootComponent() and #spawned == 2, "and back in the saddle with the horse again, without a new camera")
+expect(camera.parent == character.Mesh and camera.snapped, "the camera at the eyes was on the neck all the while")
+
+-- The game turns its view to the player again when the character gets on the
+-- horse and is off it, and for care of the horse that has a camera of its
+-- own. The eyes stay the view, with the cameras that are there, and the head
+-- stays off the screen.
+local SERVER_TURNS, NEW_BODY, CARE = "/Script/Engine.PlayerController:ClientSetViewTarget",
+    "/Script/Engine.PlayerController:ClientRestart", "/Script/ThunderHorse.ActivityComponent:OnRep_CurrentActivity"
+local GETS_ON, TAKES_BODY = "/Script/AdsMountingSystem.RiderControllerInterface:BeginMountingActor",
+    "/Script/AdsMountingSystem.RiderControllerInterface:PNMS_PossessPawn"
+-- The game looks at something else from now on: in a call that the mod is
+-- in, or in one of its own.
+local function game_turns(target, call)
+    if call then hooks[call].before() end
+    controller.view_target = target
+    if call then hooks[call].after() end
+end
+local function still_eyes()
+    return eyes() == through and #spawned == 2 and camera:IsValid() and character.Mesh.hidden.BND_head and not character.HairSlot.visible
+end
+expect(hooks[SERVER_TURNS] and hooks[NEW_BODY] and hooks[GETS_ON] and hooks[TAKES_BODY] and hooks[CARE], "the mod is in the calls of the game that turn its view")
+expect(through.AutoActivateForPlayer == 1 and camera.AutoActivateForPlayer == nil,
+    "what the game looks through is a camera for the player: the engine leaves the view at it when the player gets another body")
+game_turns(horse, GETS_ON)
+expect(still_eyes(), "when the controller turns the view to the horse that the character gets on, the eyes are the view again before that call is over")
+game_turns(horse, SERVER_TURNS)
+expect(still_eyes(), "and so they are when the server turns it")
+game_turns(horse, NEW_BODY)
+expect(still_eyes(), "when the player gets the horse to move")
+game_turns(character, TAKES_BODY)
+expect(still_eyes(), "and when the controller takes the character again, off the horse")
+game_turns(horse)
+expect(not eyes(), "a turn of the game's own is seen by the mod afterwards")
+frame()
+expect(still_eyes(), "before the next frame, the eyes are the view again")
+game_turns(character)
+loop()
+expect(still_eyes(), "and in the tick, for a UE4SS that knows no frames")
+local care = object({
+    IsA = function(_, class) return class.path == "/Script/ThunderHorse.Activity" end,
+    GetFullName = function() return "BP_Activity_MountCarePickHooves_C Care" end,
+})
+game_turns(care, CARE)
+expect(still_eyes(), "care of the horse that has a camera of its own is seen through the eyes too")
+game_turns(character)
+frame()
+expect(still_eyes(), "and so is the end of it")
+console("debug")
+expect(said("kept: the view was taken back from the game 8 times, the last time from BP_PlayerCharacter_C Character, the mod is in 5 of the game's 5 calls that turn it"),
+    "the mod says how often the game has turned its view, and to what the last time")
+
+-- Getting off the horse ends with a frame in which the game has put the
+-- character on its feet, but its body is still in the pose of getting off:
+-- the neck is in the ground. The camera lets go of the neck before that frame,
+-- and goes to it again when the body stands. The places are those that the
+-- game had, in cm; a frame is what the mod does before it, then what the game
+-- does in it, then what is drawn.
+do
+    local SADDLE, GROUND = { X = 32532.5, Y = -15510.7, Z = -3389.1 }, { X = 32429.3, Y = -15513.7, Z = -3460.0 } -- the character on the horse, and on its feet
+    local BESIDE = { X = 32475.1, Y = -15500.5, Z = -3398.8 } -- the neck at the end of getting off, beside the horse
+    local BURIED = { X = 32371.8, Y = -15503.1, Z = -3561.1 } -- the neck in that one frame
+    local STANDS = { X = 32428.0, Y = -15513.7, Z = -3408.1 } -- the neck of the character that stands
+    local before = { neck = neck_at, actor = actor_at, clock = os.clock }
+    local now = os.clock()
+    function os.clock() return now end
+    local function far(a, b) return math.sqrt((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (a.Z - b.Z) ^ 2) end
+    local function drawn_from(where) return far(place(camera), where) < 0.01 end
+    local function saddle()
+        horse.GetRider, controller.Pawn, hangs_on, body_below = rider, horse, horse, 0
+        actor_at, neck_at = copy(SADDLE), copy(BESIDE)
+        loop()
+    end
+    -- The rider gets off: the horse has no rider any more, and at the end
+    -- the player has the body of the character again.
+    local function gets_off()
+        horse.GetRider = function() return nil end
+        loop()
+        frame()
+        expect(camera.parent == character.Mesh and drawn_from(BESIDE), "while the rider gets off, the camera is on the neck")
+        frame()
+        controller.Pawn = character
+        hooks[NEW_BODY].before()
+        hooks[NEW_BODY].after()
+    end
+
+    saddle()
+    gets_off()
+    expect(camera.parent == nil and drawn_from(BESIDE), "the camera lets go of the neck when the player has the body of the character again, and stays where it is")
+    hangs_on = nil -- off the horse, still placed as in the saddle
+    for _ = 1, 3 do
+        frame()
+        neck_at.Y = neck_at.Y + 0.6 -- the pose of getting off still moves a little
+        expect(camera.parent == nil and drawn_from(BESIDE), "it waits there, for as many frames as the game takes")
+    end
+    frame()
+    actor_at, body_below, neck_at = copy(GROUND), 91.5, copy(BURIED) -- on its feet, in the pose of getting off
+    expect(drawn_from(BESIDE), "the frame in which the neck is in the ground isn't drawn from the neck")
+    frame()
+    neck_at = copy(STANDS) -- the pose of a character that stands
+    expect(drawn_from(BESIDE), "nor is the frame after it, in which the body gets its pose")
+    frame()
+    expect(camera.parent == nil, "a pose counts when it has lasted from one frame to the next")
+    frame()
+    expect(camera.parent == character.Mesh and camera.socket == "BND_neck3" and drawn_from(BESIDE), "then the camera hangs on the neck again, still where it was")
+    now = now + 0.125
+    frame()
+    expect(far(place(camera), BESIDE) > 20 and far(place(camera), STANDS) > 20 and near(far(place(camera), BESIDE) + far(place(camera), STANDS), far(BESIDE, STANDS)),
+        "and goes to the neck on a straight line, half way after half the time")
+    neck_at.X = neck_at.X + 30 -- the character walks on
+    local on_the_way = far(place(camera), neck_at)
+    now = now + 0.2
+    frame()
+    expect(drawn_from(neck_at) and on_the_way > 20, "after a quarter of a second it is at the neck, wherever that has gone")
+    neck_at.X = neck_at.X + 30
+    now = now + 5
+    frame()
+    loop()
+    expect(camera.parent == character.Mesh and drawn_from(neck_at), "and stays on it from then on")
+    expect(eyes() == through and #spawned == 2 and character.Mesh.hidden.BND_head, "all of that with the cameras that were there")
+
+    -- A game that never puts the character on its feet: the camera doesn't
+    -- wait for ever.
+    saddle()
+    expect(camera.parent == character.Mesh and drawn_from(neck_at), "in the saddle again, the camera is on the neck")
+    gets_off()
+    frame()
+    expect(camera.parent == nil, "the camera waits")
+    now = now + 2.5
+    frame()
+    now = now + 1
+    frame()
+    expect(camera.parent == character.Mesh and drawn_from(neck_at), "but not longer than two seconds")
+    now = now + 5
+    frame()
+    loop()
+    expect(camera.parent == character.Mesh and drawn_from(neck_at), "and it doesn't let go again while the character hangs on the horse")
+
+    -- The rider is in the saddle again before the character stood.
+    saddle()
+    gets_off()
+    expect(camera.parent == nil, "the camera has let go")
+    saddle()
+    frame()
+    expect(camera.parent == character.Mesh and camera.snapped and drawn_from(BESIDE), "a rider who is in the saddle again has the camera on the neck again")
+
+    -- A character that is on its feet when the player gets its body: there is
+    -- nothing to wait for.
+    gets_off()
+    saddle()
+    horse.GetRider = function() return nil end
+    loop()
+    actor_at, body_below, neck_at, hangs_on = copy(GROUND), 91.5, copy(STANDS), nil
+    controller.Pawn = character
+    hooks[NEW_BODY].after()
+    frame()
+    expect(camera.parent == character.Mesh and drawn_from(STANDS), "a character that stands already keeps the camera on its neck")
+
+    saddle()
+    neck_at, actor_at, os.clock = before.neck, before.actor, before.clock
+    loop()
+    frame()
+end
 
 -- What the game shows instead is left alone, and the head is back for it.
 local cutscene = object({})
-controller.view_target = cutscene
+game_turns(cutscene, SERVER_TURNS)
+frame()
+expect(controller.view_target == cutscene and through:IsValid(), "a view that isn't the player's isn't taken back")
 loop()
 expect(controller.view_target == cutscene and not camera:IsValid() and not through:IsValid(), "a cutscene of the game keeps the view, and both cameras of the mod are gone")
 expect(not character.Mesh.hidden.BND_head, "the head is drawn in a cutscene")
+hooks[NEW_BODY].after()
+frame()
+expect(controller.view_target == cutscene and #spawned == 2, "and nothing is taken from it while it lasts")
 controller.view_target = horse
 loop()
 through = eyes()
@@ -312,7 +526,7 @@ do
     -- Starts the game again with the mod in it. The game names this build and
     -- version, or nothing; the script of the mod is at `path`.
     local function start(build, version, path)
-        commands, loop, frame, keys, shown, printed = {}, nil, nil, {}, {}, {}
+        commands, loop, frame, keys, hooks, shown, printed = {}, nil, nil, {}, {}, {}, {}
         game.menu = nil
         game.version = build and game.says(build, version)
         assert(load(game.source, "@" .. (path or MOD .. "scripts/main.lua")))()
@@ -422,6 +636,57 @@ do
     wait(2)
     expect(not started() and #shown == 1 and shown[1].body:find("can't find out which version of the game this is", 1, true),
         "a game that names no build anywhere isn't one the mod was tried with")
+
+    -- The eyes stay the view where the mod can't be in a call of the game, or
+    -- in none of them, or isn't called on every frame: the view is taken
+    -- back before the next frame then, or in the next tick.
+    local function through_eyes()
+        keys[Key.F5]()
+        loop()
+        return eyes()
+    end
+    local function back_to_game()
+        console("view")
+        loop()
+        expect(controller.view_target == horse, "the view is the game's again")
+    end
+    start(game.build, game.made_for)
+    expect(next(hooks) == nil, "the mod isn't in a call of the game before the eyes are the view")
+    game.unknown = CARE
+    local made = #spawned
+    local seen = through_eyes()
+    expect(seen and hooks[SERVER_TURNS] and hooks[NEW_BODY] and hooks[GETS_ON] and hooks[TAKES_BODY] and not hooks[CARE]
+        and said("The mod can't be in the game's call " .. CARE), "a call that the game doesn't have costs a line in the log")
+    game_turns(care)
+    frame()
+    expect(eyes() == seen and #spawned == made + 2, "and what is done in it is seen before the next frame")
+    console("debug")
+    expect(said("the mod is in 4 of the game's 5 calls that turn it"), "the mod says in how many calls it is")
+    back_to_game()
+    game.unknown = nil
+
+    local register = RegisterHook
+    RegisterHook = nil
+    start(game.build, game.made_for)
+    made = #spawned
+    seen = through_eyes()
+    game_turns(horse)
+    frame()
+    expect(seen and eyes() == seen and next(hooks) == nil and #spawned == made + 2, "a UE4SS that lets no mod into a call of the game: the eyes are the view again before the next frame")
+    back_to_game()
+    RegisterHook = register
+
+    EngineTickAvailable = false
+    start(game.build, game.made_for)
+    made = #spawned
+    seen = through_eyes()
+    game_turns(horse)
+    loop()
+    expect(seen and frame == nil and eyes() == seen and #spawned == made + 2, "a UE4SS that knows no frames: the eyes are the view again in the next tick")
+    console("debug")
+    expect(said("turned every tick") and said("taken back from the game 1 times"), "and the mod says so")
+    back_to_game()
+    EngineTickAvailable = nil
     os.clock = real_clock
 end
 real_print("simulate.lua: all passed")
