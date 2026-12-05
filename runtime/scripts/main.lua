@@ -3,9 +3,10 @@
 -- F5 changes between the game's camera and the eyes of the character. The
 -- eyes are a camera of the mod at the place of the eyes of the character, on
 -- the horse and on foot. It looks where the game's own camera would: the
--- mouse and the stick turn it, with the game's settings, and the game steers
--- by it as before. It stays level and doesn't take the turns of the head in
--- an animation.
+-- mouse and the stick turn it, with the game's settings. The horse is steered
+-- as with the game's camera: looking around doesn't steer it, only the game's
+-- own key for steering by the view does. The view stays level and doesn't
+-- take the turns of the head in an animation.
 --
 -- The view exists on this computer only. `efp` in the console of the game
 -- changes the view as the key does and says what the mod sees, see HELP below.
@@ -217,6 +218,18 @@ end
 -- own character aren't drawn: the camera is inside of them. Those two still
 -- throw their shadow.
 --
+-- The game doesn't look through that camera itself, but through a second one
+-- of the mod, which has its lens on the lens at the eyes and so sees the
+-- same. The game takes how the camera it looks through is turned for where
+-- its own camera rests, behind the horse, and when a key that turns the horse
+-- is let go, it turns the horse on until it faces that way (in the game's
+-- files: `On Turn Input Released` of BP_PlayerMountBase reads
+-- `DesiredViewRotation`, which ThunderPlayerCameraManager::ProcessDesiredView
+-- takes from what it looks through). So the second camera goes with the body
+-- of the horse, as the arm of the game's camera does, and the horse goes on
+-- as it does with the game's camera. Was it the camera at the eyes, the horse
+-- would turn to where the rider looks after every turn.
+--
 -- When the game shows something else, as a cutscene or its photo mode, the
 -- mod lets it, and takes the view back when the game is back at the character.
 ---------------------------------------------------------------------------
@@ -241,7 +254,7 @@ local KEEP_WORLD, SNAP = 1, 2 -- EAttachmentRule
 
 local key_pressed = false -- the key was pressed since the last tick
 local wanted = false      -- first person is switched on
-local view = nil          -- while the eyes are the view: { camera, lens, controller, character, mesh, body, parts, hidden }
+local view = nil          -- while the eyes are the view: { camera, lens, through, rides, controller, character, mesh, body, parts, hidden, headless }
 local every_frame = false -- the view is turned on every frame, not only on every tick
 
 -- An angle as one between -180 and 180.
@@ -294,9 +307,10 @@ end
 -- what was taken. A part that the game had hidden itself stays hidden.
 local function show_head(shown)
     if not view then return end
-    if valid(view.mesh) then
+    if valid(view.mesh) and (view.headless or not shown) then
         try("the head of the character", function()
             if shown then view.mesh:UnHideBoneByName(FName(HEAD_BONE)) else view.mesh:HideBoneByName(FName(HEAD_BONE), 0) end -- 0: nothing is done to its physics
+            view.headless = not shown
         end)
     end
     if shown then
@@ -325,6 +339,24 @@ local function show_head(shown)
     end
 end
 
+-- Lets the camera that the game looks through go with a body, and turn as it
+-- is turned: the one the game would look at, the horse in the saddle and the
+-- character on foot.
+local function ride_on(body)
+    if not view or not valid(view.through) or not valid(body) then return end
+    if valid(view.rides) and view.rides:GetAddress() == body:GetAddress() then return end
+    try("going with the body the game would look at", function()
+        view.through:K2_AttachToComponent(body:K2_GetRootComponent(), FName("None"), SNAP, SNAP, KEEP_WORLD, false)
+        view.rides = body
+    end)
+end
+
+-- The body that the game would look at: the one the player moves.
+local function body_of(controller, character)
+    local ok, pawn = pcall(function() return controller.Pawn end)
+    return ok and valid(pawn) and pawn or character
+end
+
 -- Whether the game looks at the character or the horse of the player, with
 -- its own camera.
 local function looks_at_player(controller, target)
@@ -346,20 +378,22 @@ local function leave_eyes()
     view = nil
     try("giving the view back to the game", function()
         local controller = left.controller
-        if not valid(controller) or not valid(left.camera) then return end
+        if not valid(controller) or not valid(left.through) then return end
         local target = controller:GetViewTarget()
-        if not valid(target) or target:GetAddress() ~= left.camera:GetAddress() then return end
+        if not valid(target) or target:GetAddress() ~= left.through:GetAddress() then return end
         local pawn = controller.Pawn
         if not valid(pawn) then pawn = controller.PlayerCharacter end
         if valid(pawn) then controller:SetViewTargetWithBlend(pawn, 0.0, 0, 0.0, false) end
     end)
-    pcall(function()
-        if valid(left.camera) then left.camera:K2_DestroyActor() end
-    end)
+    for _, name in ipairs({ "through", "camera" }) do
+        pcall(function()
+            if valid(left[name]) then left[name]:K2_DestroyActor() end
+        end)
+    end
 end
 
 -- Hangs a camera on the neck of the character, with its lens where the eyes
--- are, and makes it the view.
+-- are, and makes what that lens sees the view.
 local function enter_eyes(controller, character)
     leave_eyes()
     return try("the view through the eyes", function()
@@ -373,9 +407,10 @@ local function enter_eyes(controller, character)
 
         local camera = world:SpawnActor(class, mesh:GetSocketLocation(FName(NECK_BONE)), { Pitch = 0, Yaw = 0, Roll = 0 })
         if not valid(camera) then error("the game didn't put a camera into the world", 0) end
+        -- From here on `leave_eyes` takes out of the world what was put into it.
+        view = { camera = camera, controller = controller, character = character:GetAddress(), mesh = mesh, parts = {}, hidden = {} }
         local lens = camera.CameraComponent
-        lens:SetConstraintAspectRatio(false) -- a camera of this kind has black bars otherwise
-        lens:SetFieldOfView(FIELD_OF_VIEW)
+        view.lens = lens
         -- The camera goes with the joint but doesn't turn with it: `turn_view`
         -- turns it as the head, and the lens to where the view looks.
         camera:K2_GetRootComponent():SetAbsolute(false, true, true)
@@ -383,13 +418,26 @@ local function enter_eyes(controller, character)
         lens:SetAbsolute(false, true, false)
         lens:K2_SetRelativeLocation({ X = EYES_AHEAD, Y = 0, Z = EYES_ABOVE }, false, {}, true)
 
-        view = { camera = camera, lens = lens, controller = controller, character = character:GetAddress(), mesh = mesh, parts = {}, hidden = {} }
+        -- What the game looks through: its lens sits on the lens at the eyes,
+        -- the camera itself goes with the body.
+        local through = world:SpawnActor(class, mesh:GetSocketLocation(FName(NECK_BONE)), { Pitch = 0, Yaw = 0, Roll = 0 })
+        if not valid(through) then error("the game didn't put a second camera into the world", 0) end
+        view.through = through
+        local sight = through.CameraComponent
+        sight:SetConstraintAspectRatio(false) -- a camera of this kind has black bars otherwise
+        sight:SetFieldOfView(FIELD_OF_VIEW)
+        if sight:K2_AttachToComponent(lens, FName("None"), SNAP, SNAP, KEEP_WORLD, false) == false then
+            error("the game didn't put the second camera at the eyes", 0)
+        end
+        ride_on(body_of(controller, character))
+        if not valid(view.rides) then error("the second camera can't go with the body", 0) end
+
         for _, name in ipairs(HEAD_PARTS) do
             local ok, part = pcall(function() return character[name] end)
             if ok and valid(part) then view.parts[#view.parts + 1] = part end
         end
         turn_view()
-        controller:SetViewTargetWithBlend(camera, 0.0, 0, 0.0, false)
+        controller:SetViewTargetWithBlend(through, 0.0, 0, 0.0, false)
         show_head(false)
         return true
     end)
@@ -409,8 +457,8 @@ local function tick()
     local character = controller and controller.PlayerCharacter
     if not valid(character) then return leave_eyes() end -- between two maps
     local target = try("what the game looks at", function() return controller:GetViewTarget() end)
-    local through_eyes = view ~= nil and valid(view.camera) and valid(view.mesh) and valid(target)
-        and target:GetAddress() == view.camera:GetAddress() and view.character == character:GetAddress()
+    local through_eyes = view ~= nil and valid(view.camera) and valid(view.through) and valid(view.mesh) and valid(target)
+        and target:GetAddress() == view.through:GetAddress() and view.character == character:GetAddress()
 
     if not through_eyes then
         -- Another view than the player's is the game's choice, as a cutscene.
@@ -426,6 +474,7 @@ local function tick()
     local mount = controller.OwnedMountCharacter
     local riding = valid(mount) and valid(try("GetRider", function() return mount:GetRider() end))
     view.body = riding and mount or nil
+    ride_on(body_of(controller, character))
     if not every_frame then turn_view() end
 end
 
@@ -453,6 +502,11 @@ local function describe(output)
             end
             line(string.format("eyes: %.1f cm from the top of the neck, the hidden head is read %.1f cm from there, head hidden %s, parts on the head hidden %d of %d",
                 apart(eyes, neck), apart(head, neck), tostring(view.mesh:IsBoneHiddenByName(FName(HEAD_BONE))), #view.hidden, #view.parts))
+            -- The horse is turned on to here when a key that turns it is let
+            -- go: it has to be where the body faces, not where the view looks.
+            line(string.format("steering: what the game looks through is turned %.1f degrees from the body it goes with, the view %.1f",
+                math.abs(turn_of(view.through:K2_GetActorRotation().Yaw - view.rides:K2_GetActorRotation().Yaw)),
+                math.abs(turn_of(view.controller:GetControlRotation().Yaw - view.rides:K2_GetActorRotation().Yaw))))
         end)
     end
     line("game: build " .. tostring(game_build))

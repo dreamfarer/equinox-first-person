@@ -19,8 +19,15 @@ end
 
 local printed = {}
 
-local horse = object({
-    K2_GetActorRotation = function() return { Pitch = 0, Yaw = 0, Roll = 0 } end,
+-- A body has a root, which what goes with the body hangs on.
+local function body(fields)
+    local root = object({})
+    fields.K2_GetRootComponent = function() return root end
+    return object(fields)
+end
+local heading = 0 -- where the horse faces
+local horse = body({
+    K2_GetActorRotation = function() return { Pitch = 0, Yaw = heading, Roll = 0 } end,
     GetRider = function() return object({}) end,
 })
 -- The character of the player: a body with a neck and a head, and hair.
@@ -44,7 +51,10 @@ local function head_mesh()
         SetCastHiddenShadow = function(self, cast) self.shadow = cast end,
     })
 end
-local character = object({ Mesh = head_mesh(), HairSlot = head_mesh(), HatSlot = head_mesh() })
+local character = body({
+    Mesh = head_mesh(), HairSlot = head_mesh(), HatSlot = head_mesh(),
+    K2_GetActorRotation = function() return { Pitch = 0, Yaw = 0, Roll = 0 } end,
+})
 character.HatSlot.visible = false -- no hat is worn
 local looking = { Pitch = 0, Yaw = 0, Roll = 0 } -- where the controller looks
 local controller = object({
@@ -58,7 +68,13 @@ local controller = object({
     SetControlRotation = function(_, rotation) looking = rotation end,
 })
 
--- A camera, as the game puts it into the world.
+-- A camera, as the game puts it into the world. What hangs on something is
+-- where that is if its place was snapped to it, and turns with it if its
+-- turn was.
+local function attach(self, parent, socket, location, rotation)
+    self.parent, self.socket, self.snapped, self.turns = parent, socket, location == 2, rotation == 2
+    return true
+end
 local function actor(class, location, rotation)
     return object({
         class = class, location = location, rotation = rotation,
@@ -68,16 +84,28 @@ local function actor(class, location, rotation)
             K2_SetRelativeLocation = function(self, place) self.relative = place end,
             K2_SetWorldRotation = function(self, new) self.rotation = new end,
             K2_GetComponentLocation = function(self) return { X = neck_at.X + self.relative.X, Y = neck_at.Y + self.relative.Y, Z = neck_at.Z + self.relative.Z } end,
+            K2_AttachToComponent = attach,
         }),
         K2_GetRootComponent = function(self)
             return object({ SetAbsolute = function(_, location, rotation) self.absolute = { location, rotation } end })
         end,
-        K2_AttachToComponent = function(self, parent, socket, location) self.parent, self.socket, self.snapped = parent, socket, location == 2 end,
+        K2_AttachToComponent = attach,
         K2_SetActorRotation = function(self, new) self.rotation = new end,
+        -- As in the game: what turns with a body is turned as the body.
+        K2_GetActorRotation = function(self)
+            for _, mover in ipairs({ horse, character }) do
+                if self.turns and self.parent == mover:K2_GetRootComponent() then return mover:K2_GetActorRotation() end
+            end
+            return self.rotation
+        end,
         K2_DestroyActor = function(self) self.IsValid = function() return false end end,
     })
 end
-local world = object({ SpawnActor = function(_, class, location, rotation) return actor(class, location, rotation) end })
+local spawned = {} -- the cameras of the mod, in the order it made them
+local world = object({ SpawnActor = function(_, class, location, rotation)
+    spawned[#spawned + 1] = actor(class, location, rotation)
+    return spawned[#spawned]
+end })
 
 local commands, loop, frame, keys = {}, nil, nil, {}
 function RegisterConsoleCommandHandler(name, callback) commands[name] = callback end
@@ -149,23 +177,37 @@ end
 
 -- F5: the view of the rider. A camera hangs between the eyes of the character
 -- and looks where the controller does, as far as a person in the saddle can.
+-- The game looks through a second camera, which sees the same.
 local function eyes()
     local target = controller.view_target
     return target ~= horse and target ~= character and target:IsValid() and target or nil
+end
+-- The camera at the eyes, of which `through` is the one the game looks through.
+local function head_of(through)
+    local lens = through.CameraComponent.parent
+    for _, made in ipairs(spawned) do
+        if made.CameraComponent == lens then return made end
+    end
 end
 loop()
 expect(not eyes() and not character.Mesh.hidden.BND_head, "the view is the game's until the key is pressed")
 keys[Key.F5]()
 expect(not eyes(), "the key is acted on in the tick, not when it is pressed")
 loop()
-local camera = eyes()
-expect(camera and camera.class.path == "/Script/Engine.CameraActor", "F5 makes a camera of the mod the view")
-expect(camera.parent == character.Mesh and camera.socket == "BND_neck3" and camera.snapped, "the camera hangs on the last joint of the neck, which the game animates")
+local through = eyes()
+expect(through and through.class.path == "/Script/Engine.CameraActor", "F5 makes a camera of the mod the view")
+local camera = head_of(through)
+expect(camera and camera ~= through and #spawned == 2, "it isn't the camera at the eyes, but a second one with its lens on that one's")
+expect(camera.parent == character.Mesh and camera.socket == "BND_neck3" and camera.snapped, "the camera at the eyes hangs on the last joint of the neck, which the game animates")
 expect(camera.absolute[1] == false and camera.absolute[2] == true, "it goes with the joint but doesn't turn with it")
 local lens = camera.CameraComponent
 expect(near(lens.relative.X, 6.8) and lens.relative.Y == 0 and near(lens.relative.Z, 6.3), "the lens is where the eyes are from that joint")
 expect(lens.absolute[1] == false and lens.absolute[2] == true, "and is turned on its own")
-expect(lens.constrained == false and lens.angle == 90, "the camera fills the screen")
+local sight = through.CameraComponent
+expect(sight.snapped and sight.turns and sight.socket == "None" and not sight.absolute, "the lens the game looks through is where that lens is, and turned as it is")
+expect(sight.constrained == false and sight.angle == 90, "it fills the screen")
+expect(through.parent == horse:K2_GetRootComponent() and through.turns and through.socket == "None" and not through.absolute,
+    "what the game looks through goes with the horse in the saddle, and turns as the horse does")
 expect(character.Mesh.hidden.BND_head, "the own head isn't drawn")
 expect(not character.HairSlot.visible and character.HairSlot.shadow, "nor the hair, which still throws its shadow")
 
@@ -173,9 +215,19 @@ looking = { Pitch = 20, Yaw = 60, Roll = 0 }
 frame()
 expect(near(lens.rotation.Pitch, 20) and near(lens.rotation.Yaw, 60) and lens.rotation.Roll == 0, "the view looks where the controller does")
 expect(near(camera.rotation.Pitch, 20) and near(camera.rotation.Yaw, 60), "and the head turns with it")
+-- The game turns the horse on to where the camera it looks through is turned,
+-- when a key that turns the horse is let go: that is where the horse faces
+-- already, wherever the rider looks.
+expect(near(through:K2_GetActorRotation().Yaw, 0) and near(through.rotation.Yaw, 0), "looking around doesn't turn what the game looks through")
+heading = 30
+frame()
+expect(near(through:K2_GetActorRotation().Yaw, 30), "it turns with the horse")
+expect(near(lens.rotation.Yaw, 60), "and the view stays where the rider looks")
+heading = 0
 neck_at = { X = 60, Y = 0, Z = 150 } -- the body leans forward at a gallop
 console("debug")
 expect(said("eyes: 9.3 cm from the top of the neck, the hidden head is read 51.0 cm from there"), "the camera is carried by the neck: the head that isn't drawn stands still")
+expect(said("steering: what the game looks through is turned 0.0 degrees from the body it goes with, the view 60.0"), "and the horse isn't steered by where the rider looks")
 expect(said("view: the rider's, in the saddle, turned every frame"), "the mod says whose view it is")
 neck_at = { X = 10, Y = 0, Z = 160 }
 looking = { Pitch = 340, Yaw = 200, Roll = 0 } -- the game also gives angles from 0 to 360
@@ -198,29 +250,53 @@ controller.Pawn = character
 loop()
 looking = { Pitch = 0, Yaw = 170, Roll = 0 }
 frame()
-expect(eyes() == camera and near(lens.rotation.Yaw, 170) and near(camera.rotation.Yaw, 170), "on foot the view turns all the way around, and the head with it")
+expect(eyes() == through and near(lens.rotation.Yaw, 170) and near(camera.rotation.Yaw, 170), "on foot the view turns all the way around, and the head with it")
+expect(through.parent == character:K2_GetRootComponent() and through.turns, "on foot, what the game looks through goes with the character")
 horse.GetRider = rider
 controller.Pawn = horse
+loop()
+expect(through.parent == horse:K2_GetRootComponent() and #spawned == 2, "and back in the saddle with the horse again, without a new camera")
 
 -- What the game shows instead is left alone, and the head is back for it.
 local cutscene = object({})
 controller.view_target = cutscene
 loop()
-expect(controller.view_target == cutscene and not camera:IsValid(), "a cutscene of the game keeps the view")
+expect(controller.view_target == cutscene and not camera:IsValid() and not through:IsValid(), "a cutscene of the game keeps the view, and both cameras of the mod are gone")
 expect(not character.Mesh.hidden.BND_head, "the head is drawn in a cutscene")
 controller.view_target = horse
 loop()
-camera = eyes()
+through = eyes()
+camera = through and head_of(through)
 expect(camera and character.Mesh.hidden.BND_head, "after it the view is the rider's again")
 
 console("view")
 loop()
-expect(controller.view_target == horse and not camera:IsValid(), "the view goes back to the game's camera")
+expect(controller.view_target == horse and not camera:IsValid() and not through:IsValid(), "the view goes back to the game's camera")
 expect(not character.Mesh.hidden.BND_head and character.HairSlot.visible and not character.HairSlot.shadow, "the head and the hair are drawn again")
 expect(not character.HatSlot.visible, "what the game had hidden stays hidden")
 
 console()
 expect(said("> efp view"), "without a command the console lists them")
+
+-- A game that doesn't let the second camera go with the body: the mod gives
+-- up, takes its cameras out of the world again and leaves the head alone.
+do
+    local made = #spawned
+    local root = horse.K2_GetRootComponent
+    horse.K2_GetRootComponent = function() error("the game has no such root") end
+    character.Mesh.hidden.BND_head = true -- by the game itself
+    console("view")
+    loop()
+    expect(#spawned == made + 2 and not spawned[made + 1]:IsValid() and not spawned[made + 2]:IsValid(), "cameras that can't be the view don't stay in the world")
+    expect(controller.view_target == horse and character.HairSlot.visible, "and the view stays the game's, with the hair drawn")
+    expect(character.Mesh.hidden.BND_head, "a head that the mod didn't hide isn't shown by it")
+    expect(said("going with the body the game would look at failed") and said("the view through the eyes failed"), "the log says what didn't work")
+    character.Mesh.hidden.BND_head = nil
+    horse.K2_GetRootComponent = root
+    console("view")
+    loop()
+    expect(not eyes(), "the view is the game's after that")
+end
 
 -- The mod only starts in a build of the game it was tried with. In another
 -- one, UE4SS gets nothing from it but the loop that says so in the main
