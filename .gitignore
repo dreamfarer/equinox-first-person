@@ -4,3 +4,5 @@
 .DS_Store
 AGENTS.md
 CLAUDE.md
+/tests/notice.txt
+/tests/build_id.txt
