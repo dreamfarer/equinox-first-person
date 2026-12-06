@@ -68,7 +68,9 @@ local character = body({
 hangs_on = horse -- the test begins in the saddle
 character.HatSlot.visible = false -- no hat is worn
 local looking = { Pitch = 0, Yaw = 0, Roll = 0 } -- where the controller looks
+local down = {} -- the keys that the game gets and that are down, as Unreal names them
 local controller = object({
+    IsInputKeyDown = function(_, key) return down[key.KeyName] == true end,
     OwnedMountCharacter = horse,
     PlayerCharacter = character,
     Pawn = horse,
@@ -161,7 +163,17 @@ end
 function LoopInGameThreadAfterFrames(_, callback) frame = callback end
 Key = { F5 = 0x74 }
 function RegisterKeyBind(key, callback) keys[key] = callback end
+-- A name of the game is its text here.
 function FName(name) return name end
+function string:ToString() return self end
+-- A list of the game, as UE4SS gives it to a mod: one that is written to
+-- beyond its end is made longer.
+local function list_of(items)
+    return setmetatable({ GetArrayNum = function() return #items end }, {
+        __index = function(_, index) return items[index] end,
+        __newindex = function(_, index, value) items[index] = value end,
+    })
+end
 -- The game as the mod finds it when it starts: `version` is the game's
 -- settings object of its version, and `menu` the HUD of its main menu while
 -- the player is there.
@@ -172,13 +184,103 @@ function game.says(build, version)
     return object({ Build = { ToString = function() return build end },
         Major = tonumber(major), Minor = tonumber(minor), Hotfix = tonumber(hotfix) })
 end
+-- What Unreal has that isn't from a file: the mod makes its key there.
+local OWN = "/Engine/Transient"
+local own = {}
+-- The keys of the game. The key settings of the player hold a row for every
+-- key of a context they were told about: the key that the game gives it, and
+-- the one the player chose, which the game saves (`game.saved`). The editor
+-- of the game for its keys has a list of contexts, and makes a row for every
+-- key in it when it is opened; an editor gets its list from the first of its
+-- kind (`game.editor`) when the game makes it. `game.keys` are the key
+-- settings, of a game that has them.
+local EDITOR = "/Game/UserInterface/Widgets/Keybinding/WBP_Keybinding"
+local OPENED = EDITOR .. ".WBP_Keybinding_C:BP_OnActivated"
+local function key_settings()
+    local rows = {}
+    return object({
+        told = {},
+        rows = rows,
+        RegisterInputMappingContext = function(self, context)
+            self.told[#self.told + 1] = context
+            for _, mapping in ipairs(context.mappings) do
+                local name = mapping.action.PlayerMappableKeySettings.Name
+                rows[name] = { MappingName = name, DefaultKey = { KeyName = mapping.Key.KeyName }, CurrentKey = { KeyName = game.saved[name] or mapping.Key.KeyName } }
+            end
+            return false -- as the game's own does, whatever it has done
+        end,
+        GetCurrentKeyProfile = function()
+            return object({ K2_FindKeyMapping = function(_, found, wanted)
+                local row = rows[wanted.MappingName] or { MappingName = "None", CurrentKey = { KeyName = "None" } }
+                for field, value in pairs(row) do found[field] = value end
+            end })
+        end,
+    })
+end
+-- The game's own context, with its key for the radio.
+local function game_context()
+    local settings = object({ Name = "RadioToggle", DisplayName = "Toggle Radio ON/OFF", BindingCategory = { TagName = "UI.KeybindCategory.Gameplay" } })
+    return object({ mappings = { { action = object({ PlayerMappableKeySettings = settings }), Key = { KeyName = "V" } } } })
+end
+-- An editor, with the contexts in its list. Opened, it makes its rows from
+-- them, and UE4SS calls who listens to that after it.
+local function editor_with(contexts)
+    local items = {}
+    for index, context in ipairs(contexts) do items[index] = context end
+    return object({
+        items = items,
+        InputMappingContext = list_of(items),
+        rows = {},
+        made = 0, -- how often it has made its rows
+        SetUp = function(self)
+            self.rows, self.made = {}, self.made + 1
+            for _, context in ipairs(items) do
+                if not game.keys.rows[context.mappings[1].action.PlayerMappableKeySettings.Name] then game.keys:RegisterInputMappingContext(context) end
+                for _, mapping in ipairs(context.mappings) do
+                    local settings = mapping.action.PlayerMappableKeySettings
+                    self.rows[#self.rows + 1] = { label = settings.DisplayName, heading = settings.BindingCategory.TagName, key = game.keys.rows[settings.Name].CurrentKey.KeyName }
+                end
+            end
+        end,
+    })
+end
+function game.new_keys()
+    game.saved = game.saved or {}
+    game.keys = key_settings()
+    game.editor = editor_with({ game_context() })
+end
+game.new_keys()
 function StaticFindObject(path)
     if path:find("Default__GameVersion", 1, true) and game.version then return game.version end
     if path == game.missing then return object({ IsValid = function() return false end }) end
+    if path == OWN then return object({ path = path }) end
+    if path:find(OWN .. ".", 1, true) == 1 then return own[path] or object({ IsValid = function() return false end }) end
+    if path == EDITOR .. ".Default__WBP_Keybinding_C" then return game.editor or object({ IsValid = function() return false end }) end
+    if path:find("Default__SubsystemBlueprintLibrary", 1, true) then
+        return object({ GetLocalPlayerSubSystemFromPlayerController = function(_, player, class)
+            assert(player == controller and class.path == "/Script/EnhancedInput.EnhancedInputLocalPlayerSubsystem")
+            return object({ UserSettings = game.keys })
+        end })
+    end
     return object({ path = path })
 end
+-- Something that Unreal makes for a mod. A context lists its actions with
+-- their keys.
+function StaticConstructObject(class, outer, name, flags)
+    local made = object({ class = class, outer = outer, name = name, flags = flags })
+    if class.path == "/Script/EnhancedInput.InputMappingContext" then
+        made.mappings = {}
+        made.Mappings = list_of(made.mappings)
+        made.MapKey = function(self, action, key) self.mappings[#self.mappings + 1] = { action = action, Key = key } end
+    end
+    own[outer.path .. "." .. name] = made
+    return made
+end
+-- `game.nobody`: the player is in the main menu, where there is no
+-- controller of a player with a character.
 function FindFirstOf(name)
     if name == "BP_EntryHUD_C" then return game.menu end
+    if game.nobody then return nil end
     return controller
 end
 -- A file of Lua, as Lua reads it: the script of the mod is the only one.
@@ -231,9 +333,32 @@ local function said(text)
     for _, line in ipairs(printed) do if line:find(text, 1, true) then return true end end
 end
 
--- F5: the view of the rider. A camera hangs between the eyes of the character
--- and looks where the controller does, as far as a person in the saddle can.
--- The game looks through a second camera, which sees the same.
+-- The player presses a key that the game gets: it is down for a frame.
+local function press_key(name)
+    local pass = frame or loop -- a UE4SS that knows no frames: the mod asks for the key in its tick
+    pass()
+    down[name] = true
+    pass()
+    down[name] = nil
+    pass()
+end
+local VIEW_KEY = "N"
+-- The game opens an editor for its keys: the editor makes its rows, and
+-- UE4SS calls who listens to that after it.
+local ROW = "Toggle First Person"
+local function open_editor(editor)
+    editor:SetUp()
+    hooks[OPENED].before({ get = function() return editor end })
+end
+local function row_of(editor)
+    for _, row in ipairs(editor.rows) do
+        if row.label == ROW then return row end
+    end
+end
+
+-- The key: the view of the rider. A camera hangs between the eyes of the
+-- character and looks where the controller does, as far as a person in the
+-- saddle can. The game looks through a second camera, which sees the same.
 local function eyes()
     local target = controller.view_target
     return target ~= horse and target ~= character and target:IsValid() and target or nil
@@ -247,11 +372,11 @@ local function head_of(through)
 end
 loop()
 expect(not eyes() and not character.Mesh.hidden.BND_head, "the view is the game's until the key is pressed")
-keys[Key.F5]()
+press_key(VIEW_KEY)
 expect(not eyes(), "the key is acted on in the tick, not when it is pressed")
 loop()
 local through = eyes()
-expect(through and through.class.path == "/Script/Engine.CameraActor", "F5 makes a camera of the mod the view")
+expect(through and through.class.path == "/Script/Engine.CameraActor", "the key makes a camera of the mod the view")
 local camera = head_of(through)
 expect(camera and camera ~= through and #spawned == 2, "it isn't the camera at the eyes, but a second one with its lens on that one's")
 expect(camera.parent == character.Mesh and camera.socket == "BND_neck3" and camera.snapped, "the camera at the eyes hangs on the last joint of the neck, which the game animates")
@@ -523,6 +648,78 @@ do
     expect(not eyes(), "the view is the game's after that")
 end
 
+-- The key is one of the game's. The mod makes a context with it, tells the
+-- key settings of the player about it, and puts it into the list of the
+-- game's editor for its keys, which has a row for it then. The key of the row
+-- changes the view: the one that the player gave it there.
+do
+    -- The mod reads the key again by the clock of the computer. The clock of
+    -- this test is ahead of every clock that a test above has shown the mod.
+    local real_clock, now = os.clock, os.clock() + 1000
+    function os.clock() return now end
+    local function later(seconds)
+        now = now + seconds
+        loop()
+    end
+    local NAME = "EquinoxFirstPersonView"
+    local context = game.keys.told[1]
+    local mapping = context and context.mappings[1]
+    local settings = mapping and mapping.action.PlayerMappableKeySettings
+    expect(#game.keys.told == 1 and #context.mappings == 1 and mapping.Key.KeyName == VIEW_KEY, "the key settings of the player were told once, about a context with one key")
+    expect(context.class.path == "/Script/EnhancedInput.InputMappingContext" and mapping.action.class.path == "/Script/EnhancedInput.InputAction"
+        and settings.class.path == "/Script/ThunderHorse.ThunderPlayerMappableKeySettings", "it is made of what the game's own keys are made of")
+    expect(settings.Name == NAME and settings.DisplayName == ROW and settings.BindingCategory.TagName == "UI.KeybindCategory.Gameplay",
+        "the key has a name that its row is saved by, one that the row shows, and the heading of the game that the row is under")
+    for _, made in ipairs({ context, mapping.action, settings }) do
+        expect(made.outer.path == "/Engine/Transient" and made.flags == 0x80, "Unreal keeps what the mod made")
+    end
+    expect(said(VIEW_KEY .. " changes the view, as the game's key settings have it."), "the log says which key it is")
+    keys[Key.F5]()
+    loop()
+    expect(not eyes(), "the key of UE4SS doesn't change the view while the game's keys are used")
+
+    local first = game.editor
+    later(1)
+    later(1)
+    expect(#first.items == 2 and first.items[2] == context and #game.keys.told == 1, "what an editor gets its list from has the context in it once, and the key settings aren't told again")
+    local editor = editor_with(first.items)
+    open_editor(editor)
+    expect(editor.made == 1 and #editor.rows == 2 and row_of(editor).key == VIEW_KEY and row_of(editor).heading == "UI.KeybindCategory.Gameplay",
+        "an editor that the game makes has the row when it is opened, under Gameplay, and makes its rows once")
+    local before = editor_with({ first.items[1] })
+    open_editor(before)
+    expect(before.made == 2 and #before.items == 2 and row_of(before), "an editor that the game made before is given the row when it is opened: it makes its rows again")
+    open_editor(before)
+    expect(before.made == 3 and #before.items == 2 and row_of(before), "and it has the row by itself from then on")
+
+    -- The player gives the row another key.
+    game.keys.rows[NAME].CurrentKey = { KeyName = "K" }
+    down.K = true
+    later(1)
+    frame()
+    loop()
+    expect(not eyes() and said("K changes the view, as the game's key settings have it."), "a key that is down when it becomes the key of the row isn't pressed by that")
+    down.K = nil
+    press_key(VIEW_KEY)
+    loop()
+    expect(not eyes(), "the key that the row had doesn't change the view any more")
+    press_key("K")
+    loop()
+    expect(eyes(), "the key that the player gave the row changes the view")
+    press_key("K")
+    loop()
+    expect(not eyes(), "and changes it back")
+    game.keys.rows[NAME].CurrentKey = { KeyName = "None" }
+    later(1)
+    press_key("K")
+    loop()
+    console("debug")
+    expect(not eyes() and said("No key changes the view") and said("> key: none, from the game's key settings"), "a row without a key: no key changes the view, and the mod says so")
+    game.keys.rows[NAME].CurrentKey = { KeyName = VIEW_KEY }
+    later(1)
+    os.clock = real_clock
+end
+
 -- The mod only starts by itself in a build of the game it was tried with. In
 -- another one, UE4SS gets nothing from it but the loop that asks in the main
 -- menu, with the game's box for a question, whether it is to start all the
@@ -699,7 +896,7 @@ do
     expect(commands.efp == command and #shown == 1, "what asked does nothing after that")
     console("debug")
     expect(said("> game: build " .. OTHER .. ", which the mod wasn't made for"), "the mod says that it runs in a game it wasn't made for")
-    keys[Key.F5]()
+    press_key(VIEW_KEY)
     loop()
     expect(eyes(), "and it works as in the game it was made for")
     console("view")
@@ -903,7 +1100,8 @@ do
     -- in none of them, or isn't called on every frame: the view is taken
     -- back before the next frame then, or in the next tick.
     local function through_eyes()
-        keys[Key.F5]()
+        loop() -- the key is read
+        press_key(VIEW_KEY)
         loop()
         return eyes()
     end
@@ -949,6 +1147,113 @@ do
     expect(said("turned every tick") and said("taken back from the game 1 times"), "and the mod says so")
     back_to_game()
     EngineTickAvailable = nil
+
+    -- The game saves the key that the player gave the row: it is the key
+    -- again when the game is started again.
+    game.saved = { EquinoxFirstPersonView = "K" }
+    game.new_keys()
+    start(game.build, game.made_for)
+    expect(not through_eyes(), "the key that the mod comes with isn't the key of a player who chose another one")
+    press_key("K")
+    loop()
+    expect(eyes() and said("K changes the view, as the game's key settings have it."), "the key that the game saved is")
+    back_to_game()
+    game.saved = {}
+
+    -- The editor is also opened from the main menu, before there is a
+    -- character: it has the row there, and tells the key settings itself.
+    game.new_keys()
+    game.nobody = true
+    start(game.build, game.made_for)
+    wait(3)
+    local menu_editor = editor_with(game.editor.items)
+    expect(#game.editor.items == 2 and #game.keys.told == 0 and not said("changes the view") and not said("can't be used"),
+        "in the main menu the editor has the context in its list, and no key is read")
+    open_editor(menu_editor)
+    expect(menu_editor.made == 1 and row_of(menu_editor) and row_of(menu_editor).key == VIEW_KEY and game.keys.told[2] == game.editor.items[2],
+        "an editor that is opened in the main menu has the row, and tells the key settings about its contexts")
+    game.keys.rows.EquinoxFirstPersonView.CurrentKey = { KeyName = "K" }
+    game.saved = { EquinoxFirstPersonView = "K" } -- the game saves it
+    game.nobody = nil
+    wait(2)
+    expect(not through_eyes() and said("K changes the view, as the game's key settings have it."), "the key that the player gave the row there is the key in the world")
+    press_key("K")
+    loop()
+    expect(eyes(), "and changes the view")
+    back_to_game()
+    game.saved = {}
+
+    -- The game loads its editor when it likes.
+    game.new_keys()
+    local first = game.editor
+    game.editor = nil
+    start(game.build, game.made_for)
+    expect(through_eyes() and not hooks[OPENED] and not said("failed"), "the key is the game's before the game has loaded its editor")
+    back_to_game()
+    game.editor = first
+    wait(1)
+    expect(#first.items == 2 and hooks[OPENED], "and the editor gets the row once it is loaded")
+
+    -- An editor that has no such list, as after an update of the game.
+    game.new_keys()
+    game.editor.InputMappingContext = nil
+    start(game.build, game.made_for)
+    expect(through_eyes() and said("the row in the game's editor for its keys failed") and not said("can't be used"), "without the row, the key is still the one of the game's key settings")
+    back_to_game()
+
+    -- A game whose keys can't be used: the key of UE4SS changes the view, as
+    -- it did before the row. The mod tries the game's keys again after a while.
+    game.new_keys()
+    local settings = game.keys
+    game.keys = nil
+    start(game.build, game.made_for)
+    expect(not through_eyes() and said("The game's keys can't be used: the game has no key settings for the player") and said("F5 changes the view instead."),
+        "a game without key settings for the player: the log says which key it is instead")
+    keys[Key.F5]()
+    loop()
+    console("debug")
+    expect(eyes() and said("> key: F5, the game's keys can't be used"), "the key of UE4SS changes the view there")
+    back_to_game()
+    game.keys = settings
+    wait(6)
+    keys[Key.F5]()
+    loop()
+    expect(not eyes() and through_eyes(), "the game's key is the key once the game's keys can be used")
+    back_to_game()
+
+    for path in pairs(own) do own[path] = nil end
+    local construct = StaticConstructObject
+    StaticConstructObject = nil
+    game.new_keys()
+    start(game.build, game.made_for)
+    expect(not through_eyes() and said("The game's keys can't be used"), "a UE4SS that can't make anything in the game")
+    keys[Key.F5]()
+    loop()
+    expect(eyes(), "the key of UE4SS changes the view there too")
+    back_to_game()
+    StaticConstructObject = construct
+
+    local ask = controller.IsInputKeyDown
+    controller.IsInputKeyDown = function() error("the game has no such call") end
+    game.new_keys()
+    start(game.build, game.made_for)
+    expect(not through_eyes() and said("The game's keys can't be used: ") and said("the game has no such call"), "a controller that can't be asked for a key")
+    wait(6)
+    keys[Key.F5]()
+    loop()
+    expect(eyes(), "the key of UE4SS changes the view from then on")
+    back_to_game()
+    controller.IsInputKeyDown = ask
+
+    local bind = RegisterKeyBind
+    RegisterKeyBind = nil
+    game.new_keys()
+    game.keys = nil
+    start(game.build, game.made_for)
+    loop()
+    expect(said("This UE4SS has no keys either: the view is changed with `efp view` in the console."), "a UE4SS without keys, in a game whose keys can't be used: the log names the console")
+    RegisterKeyBind = bind
+    game.new_keys()
     os.clock = real_clock
 end
 real_print("simulate.lua: all passed")

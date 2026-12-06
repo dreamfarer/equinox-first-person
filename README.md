@@ -14,13 +14,15 @@ You need to own the game on [Steam](https://store.steampowered.com/app/3258290/E
 1. Download `equinox-first-person-v….zip` from the latest release ([here](https://github.com/dreamfarer/equinox-first-person/releases/latest)) and unzip it anywhere, for example, in `Downloads`.
 2. Open the folder of the game: in Steam, right-click the game and choose **Manage**, then **Browse local files**.
 3. Close the game and copy the `ThunderHorse` folder of the release into the folder of the game, so that it merges with the `ThunderHorse` folder that is there. If Windows shows the **Replace or Skip Files** dialog, choose **Replace the files in the destination**. This happens if you already have another mod that uses UE4SS installed.
-5. Start the game and press **F5** to ride in first person, and again for the camera of the game.
+4. Start the game and press **N** to ride in first person, and again for the camera of the game.
+
+To remove the mod, delete `EquinoxFirstPerson` from `ThunderHorse/Binaries/Win64/ue4ss/Mods`. To remove UE4SS as well, delete `dwmapi.dll` and `ue4ss` from `ThunderHorse/Binaries/Win64`. This removes every other mod in there too.
+
+To use another key, open the settings of the game, go to **Controls** and then **Keybinding**: the key is **Toggle First Person** under **Gameplay**.
 
 The mod works together with [Equinox: Homecoming Show Jumping](https://github.com/dreamfarer/equinox-show-jumping). Both come with the same UE4SS, so install them in any order.
 
 The mod is made for one version of the game. After an update of the game, it asks in the main menu whether to load it anyway: it may still work, but it may also crash the game. Choose **Keep mod off** to play as without the mod, or **Load mod** to try it. You are asked at every start of the game until you install a release that is made for the updated game, so download the latest release then.
-
-To remove the mod, delete `EquinoxFirstPerson` from `ThunderHorse/Binaries/Win64/ue4ss/Mods`. To remove UE4SS as well, delete `dwmapi.dll` and `ue4ss` from `ThunderHorse/Binaries/Win64`. This removes every other mod in there too.
 
 ## Help, Feedback, Issues, Suggestions
 

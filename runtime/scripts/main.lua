@@ -1,6 +1,7 @@
 -- Equinox First Person, the part that runs in the game: a UE4SS Lua mod.
 --
--- F5 changes between the game's camera and the eyes of the character. The
+-- A key changes between the game's camera and the eyes of the character: N,
+-- or the one that the player gives it in the game's editor for its keys. The
 -- eyes are a camera of the mod at the place of the eyes of the character, on
 -- the horse and on foot. It looks where the game's own camera would: the
 -- mouse and the stick turn it, with the game's settings. The horse is steered
@@ -42,6 +43,15 @@ end
 
 local function valid(object)
     return type(object) == "userdata" and object:IsValid()
+end
+
+-- A text as the game shows one.
+local function make_text(text)
+    if type(FText) == "function" or type(FText) == "table" or type(FText) == "userdata" then
+        local ok, result = pcall(FText, text)
+        if ok and result then return result end
+    end
+    return UEHelpers.GetKismetTextLibrary():Conv_StringToText(text)
 end
 
 ---------------------------------------------------------------------------
@@ -104,14 +114,6 @@ do
     local AT_OWN_RISK = "at the player's own risk"
     local script = debug.getinfo(1, "S").source:match("^@(.+)$")
     local allowed = (...) == AT_OWN_RISK
-
-    local function make_text(text)
-        if type(FText) == "function" or type(FText) == "table" or type(FText) == "userdata" then
-            local ok, result = pcall(FText, text)
-            if ok and result then return result end
-        end
-        return UEHelpers.GetKismetTextLibrary():Conv_StringToText(text)
-    end
 
     -- A build as it is logged: it is read from a file and from the game.
     local function plain(build)
@@ -414,7 +416,6 @@ end
 -- metre from where getting off has shown it.
 ---------------------------------------------------------------------------
 
-local VIEW_KEY = "F5"
 -- How far a healthy neck moves the head, and the eyes move in the head, in
 -- degrees. A view reaches as far as both together.
 local HEAD_TURN, HEAD_UP, HEAD_DOWN = 80, 60, 50
@@ -775,8 +776,223 @@ local function enter_eyes(controller, character)
     end)
 end
 
+---------------------------------------------------------------------------
+-- The key
+--
+-- The key that changes the view is one of the game's keys. It has a row in
+-- the game's editor for its keys (Settings, Controls, Keybinding), under
+-- Gameplay, where the player gives it another key as any key of the game is
+-- given one. The game saves that choice with its own, and says in the editor
+-- when two rows have the same key.
+--
+-- The game keeps its keys as Unreal's Enhanced Input does. A context lists
+-- actions with the key of each, and the key settings of the player hold the
+-- key that was chosen instead. The editor has a list of contexts, and makes
+-- a row for every key in them that is on the keyboard or the mouse and has
+-- the game's settings for a key, with one of the game's headings (in the
+-- game's files: `SetUp` and `SetupKeys` of WBP_Keybinding go through its
+-- `InputMappingContext`). So the mod makes a context with one action and its
+-- key, tells the key settings of the player about it as the editor does for
+-- the game's own, and puts it into that list: into the one that an editor
+-- gets its list from when the game makes it, and into an editor that was made
+-- before that, which makes its rows again then. The game makes the rows
+-- whenever the editor is opened. The list is seen to from when the mod
+-- starts: the editor is also opened from the main menu, where there is no
+-- character yet, and tells the key settings about the context itself then.
+--
+-- The game isn't given that context for its input: a mod can't be called
+-- when the game finds an action pressed. Instead the mod reads from the key
+-- settings which key the row has, as the row itself does (`GetCurrentKey` of
+-- WBP_Keybinding_PC), and asks the controller of the player on every frame
+-- whether that key is down. The controller knows of the keys that the game
+-- gets, as the game's own keys do: not of one that is typed into the chat or
+-- pressed in a menu.
+--
+-- The editor takes no F key for a row, and not some other keys, unless it is
+-- the key that the row has from the game (`KeyBanlist` of WBP_Keybinding_PC).
+-- So the key is one that the editor takes for every row, and that the game
+-- doesn't use: a player who gave it away can choose it again.
+--
+-- Where the game's keys can't be used, as after an update of the game, the
+-- view is changed with the key of UE4SS that changed it before the row.
+---------------------------------------------------------------------------
+
+local VIEW_KEY = "N"   -- the key until the player chooses another one, as Unreal names it
+local SPARE_KEY = "F5" -- the key of UE4SS, for where the game's keys can't be used
+-- What the game's key settings save the choice of the player by. With
+-- another name here, everyone has the key above again.
+local KEY_NAME = "EquinoxFirstPersonView"
+local KEY_LABEL = "Toggle First Person" -- the row, named as the game names its own
+local KEY_HEADING = "UI.KeybindCategory.Gameplay"
+local EDITOR = "/Game/UserInterface/Widgets/Keybinding/WBP_Keybinding"
+local OPENED = EDITOR .. ".WBP_Keybinding_C:BP_OnActivated"
+local OWN = "/Engine/Transient" -- where Unreal has what isn't from a file
+-- EObjectFlags, RF_MarkAsRootSet: Unreal keeps what was made with it, also
+-- while nothing of the game uses it.
+local KEPT = 0x80
+local FIRST = 0 -- EPlayerMappableKeySlot: a row has one key
+-- In seconds: how long after the key was read it is read again, and after
+-- it couldn't be read, and how long after no player was found one is looked
+-- for again.
+local READ_AFTER, TRIED_AFTER, LOOKED_AFTER = 0.25, 5, 1
+
+local has_spare = type(RegisterKeyBind) == "function" and type(Key) == "table" and Key[SPARE_KEY] ~= nil
+local key = nil         -- while the game's keys are used: { name, at }, the key of the row and what the controller is asked for; a row without a key has neither
+local key_down = nil    -- whether that key was down when the controller was asked the last time
+local spare = false     -- the game's keys can't be used: the key of UE4SS changes the view
+local context = nil     -- the context of the mod, with its key
+local told = nil        -- the key settings that were told about the context
+local in_editor = false -- the mod is in the call of the game that opens its editor
+local read_at = 0       -- when the key is read the next time
+local look_at = 0       -- when the player is looked for the next time, while there is none
+
+local function part(path, what)
+    local found = StaticFindObject(path)
+    if not valid(found) then error("the game has no " .. what, 0) end
+    return found
+end
+
+-- Something of the mod's own, of a class of the game. It is found where it
+-- was made before: UE4SS can start a mod again.
+local function own(class, name)
+    local found = StaticFindObject(OWN .. "." .. name)
+    if valid(found) then return found end
+    found = StaticConstructObject(part(class, "class " .. class), part(OWN, "place for what isn't from a file"), FName(name), KEPT)
+    if not valid(found) then error("the game didn't make something of its class " .. class, 0) end
+    return found
+end
+
+-- The context of the mod: one action with its key. The action has the game's
+-- settings for a key, which name the row and the heading it is under.
+local function key_context()
+    if valid(context) then return context end
+    local action = own("/Script/EnhancedInput.InputAction", "EquinoxFirstPersonView")
+    local settings = own("/Script/ThunderHorse.ThunderPlayerMappableKeySettings", "EquinoxFirstPersonViewKey")
+    settings.Name = FName(KEY_NAME)
+    settings.DisplayName = make_text(KEY_LABEL)
+    settings.BindingCategory = { TagName = FName(KEY_HEADING) }
+    action.PlayerMappableKeySettings = settings
+    local made = own("/Script/EnhancedInput.InputMappingContext", "EquinoxFirstPersonKeys")
+    if made.Mappings:GetArrayNum() == 0 then made:MapKey(action, { KeyName = FName(VIEW_KEY) }) end
+    context = made
+    return made
+end
+
+-- Puts the context into the list of an editor, unless it is in it. Says
+-- whether it was put there now.
+local function list_in(owner, made)
+    local list, address = owner.InputMappingContext, made:GetAddress()
+    local number = list:GetArrayNum()
+    for index = 1, number do
+        local one = list[index]
+        if valid(one) and one:GetAddress() == address then return false end
+    end
+    list[number + 1] = made -- UE4SS makes a list longer that is written to beyond its end
+    return true
+end
+
+-- Gives the editor the row, once the game has loaded its editor.
+local function show_in_editor(made)
+    local first = StaticFindObject(EDITOR .. ".Default__WBP_Keybinding_C") -- what an editor gets its list from
+    if not valid(first) then return end
+    list_in(first, made)
+    if in_editor or type(RegisterHook) ~= "function" then return end
+    in_editor = true -- tried once: a call that the game doesn't have isn't there later either
+    -- UE4SS calls this after the game has opened its editor and made the rows.
+    RegisterHook(OPENED, function(opened)
+        local ok, problem = pcall(function()
+            local editor = opened:get()
+            if valid(editor) and valid(context) and list_in(editor, context) then editor:SetUp() end
+        end)
+        if not ok then log_once("An editor that the game made before can't be given the row: " .. tostring(problem)) end
+    end)
+end
+
+-- The key that the row has, as Unreal names it, from the key settings of the
+-- player: nil for a row without a key. Fails where the game's keys can't be
+-- used.
+local function read_key(controller, made)
+    local library = part("/Script/Engine.Default__SubsystemBlueprintLibrary", "way to the input of a player")
+    local input = library:GetLocalPlayerSubSystemFromPlayerController(controller,
+        part("/Script/EnhancedInput.EnhancedInputLocalPlayerSubsystem", "input of a player that has key settings"))
+    local settings = valid(input) and input.UserSettings
+    if not valid(settings) then error("the game has no key settings for the player", 0) end
+    -- Whether the key settings took it is seen below, not by what this call
+    -- says: the editor doesn't go by that either.
+    if told ~= settings:GetAddress() then
+        settings:RegisterInputMappingContext(made)
+        told = settings:GetAddress()
+    end
+    local profile = settings:GetCurrentKeyProfile()
+    if not valid(profile) then error("the game's key settings have no keys of the player", 0) end
+    local row = {}
+    profile:K2_FindKeyMapping(row, { MappingName = FName(KEY_NAME), Slot = FIRST, NewKey = { KeyName = FName(VIEW_KEY) } })
+    if not row.MappingName or row.MappingName:ToString() ~= KEY_NAME then
+        told = nil -- they are told again the next time
+        error("the game's key settings don't hold the key of the mod", 0)
+    end
+    local name = row.CurrentKey.KeyName:ToString()
+    return name ~= "None" and name or nil
+end
+
+local function without_game_keys(problem)
+    key, key_down, spare = nil, nil, true
+    log_once("The game's keys can't be used: " .. tostring(problem))
+    log_once(has_spare and SPARE_KEY .. " changes the view instead." or "This UE4SS has no keys either: the view is changed with `efp view` in the console.")
+end
+
+-- Sees to the row, and reads the key from the game's key settings, a few
+-- times a second: the game may have loaded its editor, and the player may
+-- have given the row another key. Called on every tick.
+local function check_key()
+    local now = os.clock()
+    if now < read_at then return end
+    read_at = now + READ_AFTER
+    local NOBODY = false -- there is no character to look through the eyes of: the key isn't read
+    local ok, name = pcall(function()
+        local made = key_context()
+        -- Without the row the key is still the one of the key settings.
+        try("the row in the game's editor for its keys", function() show_in_editor(made) end)
+        -- To look for a player that isn't there costs time.
+        if not valid(controller_cache) then
+            if now < look_at then return NOBODY end
+            look_at = now + LOOKED_AFTER
+        end
+        local controller = get_controller()
+        if not controller or not valid(controller.PlayerCharacter) then return NOBODY end
+        return read_key(controller, made)
+    end)
+    if not ok then
+        read_at = now + TRIED_AFTER
+        return without_game_keys(name)
+    end
+    if name == NOBODY then return end
+    if key and key.name == name and not spare then return end
+    key, key_down, spare = { name = name, at = name and { KeyName = FName(name) } }, nil, false
+    log(name and name .. " changes the view, as the game's key settings have it." or "No key changes the view: its row in the game's editor for its keys has none.")
+end
+
+-- Takes the key as pressed when the controller of the player says that it is
+-- down and didn't say so before. Called on every frame.
+local function watch_key()
+    local controller = controller_cache
+    if not key or not key.at or not valid(controller) then
+        key_down = nil
+        return
+    end
+    local ok, down = pcall(function() return controller:IsInputKeyDown(key.at) end)
+    if not ok then
+        read_at = math.huge -- what can't be asked for isn't read either
+        return without_game_keys(down)
+    end
+    if down == true and key_down == false then key_pressed = true end
+    key_down = down == true
+end
+
 local tried = -100
 local function tick()
+    check_key()
+    if not every_frame then watch_key() end
     if key_pressed then
         key_pressed = false
         wanted = not wanted
@@ -855,6 +1071,8 @@ local function describe(output)
         end)
     end
     line("game: build " .. tostring(game_build))
+    line("key: " .. (key and (key.name or "none") .. ", from the game's key settings"
+        or spare and (has_spare and SPARE_KEY or "none") .. ", the game's keys can't be used" or "not read yet"))
     line(string.format("view: %s, turned %s", view and (view.body and "the rider's, in the saddle" or "the rider's, on foot")
         or wanted and "the rider's once the game looks at the character" or "the game's", every_frame and "every frame" or "every tick"))
     -- How often the game has turned its view to the player while the eyes
@@ -868,7 +1086,7 @@ local function describe(output)
 end
 
 local HELP = {
-    "efp view         the view of the rider or the game's camera, as the F5 key",
+    "efp view         the view of the rider or the game's camera, as the key for it",
     "efp debug        what the mod sees, also written to UE4SS.log",
 }
 
@@ -885,19 +1103,21 @@ RegisterConsoleCommandHandler("efp", function(_, parameters, output)
 end)
 
 LoopInGameThreadWithDelay(30, safe_tick)
--- The key is pressed outside of the game's own thread: it is acted on in the tick.
-if type(RegisterKeyBind) == "function" and type(Key) == "table" and Key[VIEW_KEY] then
-    RegisterKeyBind(Key[VIEW_KEY], function() key_pressed = true end)
-else
-    log("This UE4SS has no keys: the view is changed with `efp view` in the console.")
+-- The key of UE4SS only counts where the game's keys can't be used. It is
+-- pressed outside of the game's own thread: it is acted on in the tick.
+if has_spare then
+    RegisterKeyBind(Key[SPARE_KEY], function()
+        if spare then key_pressed = true end
+    end)
 end
 -- A view that is turned on every tick only would stutter, and one that is
 -- taken back from the game on every tick only would flicker.
 if type(LoopInGameThreadAfterFrames) == "function" and EngineTickAvailable ~= false then
     every_frame = pcall(LoopInGameThreadAfterFrames, 1, function()
+        watch_key()
         keep_view()
         land()
         turn_view()
     end)
 end
-log("Started. " .. VIEW_KEY .. " changes the view.")
+log("Started. The view is changed with the key that its row has in the game's editor for its keys: " .. VIEW_KEY .. " until it is given another one.")
